@@ -1,0 +1,38 @@
+! Paste after replacing both placeholders; use the same local-user password on all active lab devices.
+enable
+configure terminal
+hostname SW1
+ip domain-name lab.local
+enable secret CHANGE_ME_ENABLE_SECRET
+username netadmin privilege 15 secret CHANGE_ME_PASSWORD
+crypto key generate rsa modulus 2048
+ip ssh version 2
+cdp run
+no ip http server
+service password-encryption
+banner motd #Authorized access only. Activity is monitored.#
+ntp server 192.168.56.1
+logging buffered 32768
+ip routing
+!
+interface GigabitEthernet0/0
+ description MGMT
+ no switchport
+ ip address 192.168.56.14 255.255.255.0
+ no shutdown
+interface GigabitEthernet0/1
+ description to R1
+ no switchport
+ ip address 10.0.14.2 255.255.255.252
+ no shutdown
+!
+router ospf 1
+ router-id 4.4.4.4
+ network 10.0.14.0 0.0.0.3 area 0
+ network 4.4.4.4 0.0.0.0 area 0
+!
+line vty 0 4
+ login local
+ transport input ssh
+end
+write memory

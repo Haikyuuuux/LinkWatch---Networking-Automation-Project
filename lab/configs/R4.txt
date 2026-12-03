@@ -1,0 +1,28 @@
+! Optional management-only R4 template; R4 is not in the active four-device inventory.
+enable
+configure terminal
+hostname R4
+ip domain-name lab.local
+enable secret CHANGE_ME_ENABLE_SECRET
+username netadmin privilege 15 secret CHANGE_ME_PASSWORD
+crypto key generate rsa modulus 2048
+ip ssh version 2
+cdp run
+no ip http server
+service password-encryption
+banner motd #Authorized access only. Activity is monitored.#
+ntp server 192.168.56.1
+logging buffered 32768
+line vty 0 4
+ login local
+ transport input ssh
+exit
+interface GigabitEthernet0/0
+ ip address 192.168.56.15 255.255.255.0
+ no shutdown
+exit
+interface GigabitEthernet0/1
+ cdp enable
+ no shutdown
+end
+write memory

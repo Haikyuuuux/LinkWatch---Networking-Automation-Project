@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LinkWatch — Network Operations &amp; Topology Monitor</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <!-- Unified Sticky NOC Navigation Bar -->
+  <nav class="navbar" aria-label="Main Navigation">
+    <div class="nav-inner">
+      <div class="nav-top">
+        <div class="brand">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <rect x="3" y="5" width="26" height="22" rx="4" stroke="currentColor" stroke-width="2"/>
+              <path d="M9 12h14M9 20h14M16 8v16" stroke="currentColor" stroke-width="1.5" stroke-opacity="0.45"/>
+              <circle cx="10" cy="12" r="2.3" fill="#10b981"/>
+              <circle cx="22" cy="12" r="2.3" fill="#0284c7"/>
+              <circle cx="10" cy="20" r="2.3" fill="#0284c7"/>
+              <circle cx="22" cy="20" r="2.3" fill="#10b981"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <strong>LinkWatch</strong>
+            <span class="brand-sub">CDP / OSPF NOC CONSOLE</span>
+          </div>
+        </div>
+
+        <div class="top-right">
+          <span id="mode-badge" class="mode">Loading...</span>
+          <button id="theme-toggle" class="btn small icon-btn" type="button" aria-label="Toggle dark mode" title="Toggle NOC theme">
+            <svg class="icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+            <svg class="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" hidden><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
+          </button>
+          <button id="report-export" class="btn small" disabled>Export report</button>
+          <button id="sim-reset" class="btn small danger-outline" hidden>Reset simulation</button>
+        </div>
+      </div>
+
+      <div class="tabs" role="tablist" aria-label="Sections">
+        <button data-tab="overview" role="tab" aria-selected="true" class="active">Monitor</button>
+        <button data-tab="topology" role="tab" aria-selected="false">Topology</button>
+        <button data-tab="health" role="tab" aria-selected="false">Reachability</button>
+        <button data-tab="compliance" role="tab" aria-selected="false">Compliance</button>
+        <button data-tab="crud" role="tab" aria-selected="false">Operations</button>
+        <button data-tab="backups" role="tab" aria-selected="false">Backups</button>
+        <details class="demo-menu">
+          <summary>Demo</summary>
+          <div class="demo-menu-list">
+            <button data-tab="guide" role="tab" aria-selected="false">Guided walkthrough</button>
+          </div>
+        </details>
+      </div>
+    </div>
+  </nav>
+
+  <main>
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden>
+      <span id="notice-text"></span>
+      <button id="notice-close" class="notice-close" type="button" aria-label="Dismiss notification">&times;</button>
+    </div>
+
+    <section id="tab-overview" class="tab" role="tabpanel">
+      <header class="page-heading">
+        <div>
+          <p class="eyebrow">OPERATIONS CENTER // TELEMETRY</p>
+          <h1>Network monitor</h1>
+          <p>Real-time SSH reachability, CDP/OSPF state, and running-config drift detection.</p>
+        </div>
+      </header>
+
+      <!-- Live NOC KPI Telemetry Strip -->
+      <div class="noc-kpi-strip" aria-label="Network summary metrics">
+        <button type="button" class="kpi-card is-loading" id="kpi-card-devices" data-kpi-scroll="devices-card">
+          <span class="kpi-head"><span class="kpi-label">MANAGED NODES</span><span class="kpi-action">Inventory &darr;</span></span>
+          <strong class="kpi-value" id="kpi-devices">--</strong>
+          <span class="kpi-sub" id="kpi-devices-sub">Polling SSH reachability</span>
+        </button>
+        <button type="button" class="kpi-card is-loading" id="kpi-card-links" data-kpi-go="topology">
+          <span class="kpi-head"><span class="kpi-label">CDP LINKS UP</span><span class="kpi-action">Topology &rarr;</span></span>
+          <strong class="kpi-value" id="kpi-links">--</strong>
+          <span class="kpi-sub" id="kpi-links-sub">Awaiting topology discovery</span>
+        </button>
+        <button type="button" class="kpi-card is-loading" id="kpi-card-ospf" data-kpi-go="health">
+          <span class="kpi-head"><span class="kpi-label">OSPF ADJACENCIES</span><span class="kpi-action">Health &rarr;</span></span>
+          <strong class="kpi-value" id="kpi-ospf">--</strong>
+          <span class="kpi-sub" id="kpi-ospf-sub">Run Reachability probe</span>
+        </button>
+        <button type="button" class="kpi-card is-loading" id="kpi-card-compliance" data-kpi-go="compliance">
+          <span class="kpi-head"><span class="kpi-label">POLICY BASELINE</span><span class="kpi-action">Audit &rarr;</span></span>
+          <strong class="kpi-value" id="kpi-compliance">--</strong>
+          <span class="kpi-sub" id="kpi-compliance-sub">7 IOS hardening rules</span>
+        </button>
+        <button type="button" class="kpi-card is-loading" id="kpi-card-alerts" data-kpi-scroll="config-alerts-card">
+          <span class="kpi-head"><span class="kpi-label">CONFIG DRIFT ALERTS</span><span class="kpi-action">Alerts &darr;</span></span>
+          <strong class="kpi-value" id="kpi-alerts">0</strong>
+          <span class="kpi-sub" id="kpi-alerts-sub">Running-config watcher</span>
+        </button>
+      </div>
+
+      <div class="card" id="config-alerts-card">
+        <div class="card-head">
+          <div>
+            <h2>Configuration changes <span id="config-alert-count" class="badge muted" role="status" aria-live="polite">0</span></h2>
+            <p id="config-monitor-status" class="hint">Waiting for the server-side monitor.</p>
+          </div>
+          <button id="config-alerts-toggle" class="link" type="button" aria-controls="config-alerts" aria-expanded="false" hidden>View all alerts</button>
+        </div>
+        <div id="config-alerts"></div>
+      </div>
+
+      <div class="card" id="devices-card">
+        <div class="card-head">
+          <div>
+            <h2>Managed inventory</h2>
+            <p id="monitor-status" class="hint" role="status" aria-live="polite">Checking device availability...</p>
+          </div>
+          <div class="card-head-tools">
+            <input id="device-filter" class="table-search" type="search" placeholder="Filter name, role, or IP..." aria-label="Filter managed inventory">
+          </div>
+        </div>
+        <div id="devices" class="table-wrap"></div>
+      </div>
+
+      <details class="card activity-card">
+        <summary>Recent syslog &amp; automation events</summary>
+        <div id="events"></div>
+      </details>
+    </section>
+
+    <section id="tab-topology" class="tab" hidden>
+      <header class="page-heading">
+        <div>
+          <p class="eyebrow">CDP DISCOVERY // LOGICAL WORKSPACE</p>
+          <h1>Network topology</h1>
+          <p>Interactive device links and port status learned dynamically via Cisco Discovery Protocol.</p>
+        </div>
+        <button id="btn-discover2" class="btn primary">Discover again</button>
+      </header>
+      <div class="card pt-workspace-card">
+        <div class="pt-toolbar">
+          <div class="pt-workspace-title">
+            <span class="pt-dot-live" aria-hidden="true"></span>
+            <span>LOGICAL WORKSPACE // CDP NEIGHBOR GRAPH</span>
+          </div>
+          <div class="pt-legend" aria-label="Topology legend">
+            <span class="pt-legend-item"><span class="pt-led up"></span>Port Up</span>
+            <span class="pt-legend-item"><span class="pt-led down"></span>Port Down</span>
+            <span class="pt-legend-item"><span class="pt-led ext"></span>External</span>
+            <button id="topo-reset-layout" class="btn small" type="button" hidden>Reset layout</button>
+          </div>
+        </div>
+
+        <div class="topo-wrap">
+          <div id="topo" class="pt-canvas"></div>
+          <aside id="topo-detail" class="topo-detail">
+            <div class="pt-inspector-head">DEVICE INSPECTOR</div>
+            <p class="hint">Click any router or switch node on the logical workspace to inspect its IOS version, management IP, and interface port states.</p>
+          </aside>
+        </div>
+        <div id="discover-job"></div>
+        <div id="sim-link-controls" class="inline-form sim-bar" hidden>
+          <label>Simulation link<select id="sim-link"></select></label>
+          <button id="sim-link-toggle" class="btn">Shut interface</button>
+          <span class="hint">Simulation helper; in the live lab, shut an interface in EVE-NG.</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-health" class="tab" hidden>
+      <header class="page-heading">
+        <div>
+          <p class="eyebrow">ROUTING &amp; CONNECTIVITY</p>
+          <h1>Reachability</h1>
+          <p>Verify end-to-end ICMP reachability and OSPF neighbor adjacency states.</p>
+        </div>
+      </header>
+      <div class="card">
+        <div class="card-head">
+          <button id="btn-reachability" class="btn primary">Check network health</button>
+        </div>
+        <div class="callout-tip">
+          <span><strong>Tip:</strong> Apply the <code>Loopback0</code> template first for routed OSPF probes.</span>
+          <button class="link" data-go="crud">Go to Operations &rarr;</button>
+        </div>
+        <div id="reachability-results"></div>
+      </div>
+    </section>
+
+    <section id="tab-compliance" class="tab" hidden>
+      <header class="page-heading">
+        <div>
+          <p class="eyebrow">IOS HARDENING // POLICY MANAGEMENT</p>
+          <h1>Compliance</h1>
+          <p>Audit the Cisco IOS security baseline and automatically remediate configuration drift.</p>
+        </div>
+      </header>
+      <div class="card">
+        <div class="card-head">
+          <div class="actions">
+            <button id="btn-audit" class="btn primary">Run audit</button>
+            <button id="btn-remediate" class="btn">Fix everything that fails</button>
+          </div>
+        </div>
+        <div id="comp-summary"></div>
+        <div id="comp-job"></div>
+        <div id="comp-matrix" class="table-wrap"></div>
+      </div>
+
+      <div class="card demo-sandbox">
+        <div class="card-head">
+          <h2>Demo tool: simulate a careless change</h2>
+          <span class="badge warn">DEMO SANDBOX</span>
+        </div>
+        <p class="hint">Applies risky settings to one device (HTTP server on, Telnet allowed, SSHv2 off, password encryption off). Run the audit again to see the drift, then fix it.</p>
+        <div class="inline-form">
+          <label>Device<select id="drift-device"></select></label>
+          <button id="btn-drift" class="btn">Apply risky change</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-crud" class="tab crud-page" hidden>
+      <header class="page-heading crud-page-heading">
+        <div>
+          <p class="eyebrow">OSPF ROUTING &amp; IOS AUTOMATION</p>
+          <h1>Device operations</h1>
+          <p>Manage OSPF routing and basic Cisco IOS CLI operations with read-back verification.</p>
+        </div>
+        <span class="crud-verified"><span aria-hidden="true">✓</span> Changes are read-back verified</span>
+      </header>
+
+      <div class="crud-layout">
+        <section class="card crud-picker" aria-labelledby="crud-picker-title">
+          <div class="crud-step-heading">
+            <span class="crud-step-number">01</span>
+            <div>
+              <h2 id="crud-picker-title">Choose an action</h2>
+              <p class="hint">Start with what you want to do.</p>
+            </div>
+          </div>
+          <div id="crud-categories" class="crud-categories" role="group" aria-label="Operation category"></div>
+          <div id="crud-actions" class="crud-action-list" role="group" aria-label="Available operations"></div>
+        </section>
+
+        <section class="card crud-config-card" aria-labelledby="crud-config-title">
+          <form id="crud-form">
+            <input id="crud-action" type="hidden" value="create_ospf_network">
+            <datalist id="crud-ifaces-list"></datalist>
+            <div class="crud-step-heading">
+              <span class="crud-step-number">02</span>
+              <div>
+                <p class="eyebrow">SET UP</p>
+                <h2 id="crud-config-title">Advertise OSPF network</h2>
+              </div>
+            </div>
+            <p id="crud-help" class="crud-help" role="status" aria-live="polite"></p>
+            <div id="crud-params" class="crud-params"></div>
+
+            <fieldset class="crud-targets">
+              <legend>03 &nbsp; Choose target devices</legend>
+              <div class="crud-targets-head">
+                <p class="hint">Selected devices all receive this operation.</p>
+                <div class="crud-target-presets" role="group" aria-label="Quick target selection">
+                  <button type="button" class="btn small" data-crud-select="all">All</button>
+                  <button type="button" class="btn small" data-crud-select="router">Routers</button>
+                  <button type="button" class="btn small" data-crud-select="switch">Switches</button>
+                  <button type="button" class="btn small" data-crud-select="none">None</button>
+                </div>
+              </div>
+              <div id="crud-devices" class="crud-device-grid"></div>
+            </fieldset>
+
+            <div id="crud-confirmation" class="crud-confirmation" hidden>
+              <span class="crud-warning-icon" aria-hidden="true">!</span>
+              <label for="crud-confirm">This deletion is permanent. Type <strong>DELETE</strong> to continue.
+                <input id="crud-confirm" autocomplete="off" spellcheck="false" placeholder="Type DELETE">
+              </label>
+            </div>
+
+            <div id="crud-template-tools" class="crud-template-tools">
+              <button id="crud-preview-btn" class="btn" type="button">Preview IOS commands</button>
+              <details id="crud-preview-details">
+                <summary>IOS CLI preview</summary>
+                <div class="terminal-wrap">
+                  <div class="terminal-bar">
+                    <div class="dots"><span></span><span></span><span></span></div>
+                    <span class="terminal-title">cisco-ios // CLI command preview</span>
+                    <button type="button" class="terminal-copy" data-copy-target="crud-preview">Copy</button>
+                  </div>
+                  <pre id="crud-preview" class="console">Preview the commands for the selected devices.</pre>
+                </div>
+              </details>
+            </div>
+
+            <div class="crud-submit-row">
+              <button id="crud-run" class="btn primary crud-run" type="submit">
+                Advertise OSPF network
+              </button>
+              <span class="crud-save-note">Saved to NVRAM &amp; verified after write</span>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      <section class="card crud-results-card" aria-labelledby="crud-results-title">
+        <div class="crud-results-heading">
+          <div>
+            <p class="eyebrow">EXECUTION LOG</p>
+            <h2 id="crud-results-title">Operation results</h2>
+          </div>
+          <span class="crud-results-note">Per-device status and IOS CLI output</span>
+        </div>
+        <div id="crud-job" role="status" aria-live="polite"></div>
+        <div id="crud-timing"></div>
+        <div class="actions rollback-bar">
+          <button id="ops-rollback" class="btn" disabled>Rollback last template change</button>
+          <span id="ops-rollback-info" class="hint">Rollback becomes available after a template change.</span>
+        </div>
+      </section>
+    </section>
+
+    <section id="tab-backups" class="tab" hidden>
+      <header class="page-heading">
+        <div>
+          <p class="eyebrow">ARCHIVE &amp; DIFF</p>
+          <h1>Backups</h1>
+          <p>Snapshot, line-diff, and restore supported running-configuration changes per device.</p>
+        </div>
+      </header>
+      <div class="card">
+        <div class="card-head">
+          <h2>Saved configurations</h2>
+          <button id="bk-run" class="btn primary">Back up all devices now</button>
+        </div>
+        <div id="bk-job"></div>
+        <div id="bk-list" class="table-wrap"></div>
+      </div>
+      <div class="card">
+        <h2>Running-config diff</h2>
+        <div class="grid">
+          <label>Device<select id="bk-device"></select></label>
+          <label>Older backup<select id="bk-a"></select></label>
+          <label>Newer backup<select id="bk-b"></select></label>
+        </div>
+        <div class="actions"><button id="bk-diff-btn" class="btn primary">Compare snapshots</button></div>
+        <div id="bk-diff"></div>
+        <div class="backup-restore">
+          <h3>Restore a saved backup</h3>
+          <p class="hint">Restores supported changes from the selected snapshot to this device only, after saving its current config. Management-interface changes and unsupported IOS differences are blocked.</p>
+          <div class="grid">
+            <label>Backup to restore<select id="bk-restore"></select></label>
+            <label>Type RESTORE to confirm<input id="bk-restore-confirm" autocomplete="off" spellcheck="false" placeholder="Type RESTORE"></label>
+          </div>
+          <div class="actions">
+            <button id="bk-restore-btn" class="btn danger-outline" type="button" disabled>Restore backup to selected device</button>
+          </div>
+          <div id="bk-restore-job" role="status" aria-live="polite"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-guide" class="tab" hidden>
+      <header class="page-heading">
+        <div>
+          <p class="eyebrow">LAB PRESENTATION</p>
+          <h1>Guided walkthrough</h1>
+          <p>Step-by-step live demonstration of automated discovery, compliance, remediation, and rollback.</p>
+        </div>
+      </header>
+      <div class="card">
+        <ol id="guide-steps" class="steps"></ol>
+      </div>
+    </section>
+  </main>
+  <dialog id="confirm-dialog" class="noc-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <form method="dialog" class="noc-dialog-card">
+      <div class="noc-dialog-head">
+        <p class="eyebrow">CONFIRMATION REQUIRED</p>
+        <h2 id="confirm-title">Confirm action</h2>
+      </div>
+      <p id="confirm-message" class="noc-dialog-body"></p>
+      <div class="noc-dialog-actions">
+        <button id="confirm-cancel" class="btn" type="button" value="cancel">Cancel</button>
+        <button id="confirm-accept" class="btn primary" type="submit" value="confirm">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
