@@ -1889,7 +1889,6 @@
     $("#device-name").value = device ? device.name : "";
     $("#device-host").value = device ? device.host : "";
     $("#device-role").value = device ? device.role : "router";
-    $("#device-loopback").value = device ? (device.loopback || "") : "";
     $("#device-dialog").showModal();
   }
 
@@ -2141,7 +2140,6 @@
           name: $("#device-name").value.trim(),
           host: $("#device-host").value.trim(),
           role: $("#device-role").value,
-          loopback: $("#device-loopback").value.trim(),
         };
         if (original) await api("PUT", `/api/inventory/${encodeURIComponent(original)}`, payload);
         else await api("POST", "/api/inventory", payload);

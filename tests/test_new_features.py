@@ -421,10 +421,26 @@ class ManualCliTests(unittest.TestCase):
         for cmd in (
             "interface GigabitEthernet0/0\nshutdown",
             "int g0/0\nshut",
+            "int g0/0\nsh",
+            "int g0/0\nshu",
+            "int g0/0\nno ip",
+            "int g0/0\nno ip add",
+            "int g0/0\nno ip address",
+            "int g0/0\nip add 10.0.0.1 255.255.255.0",
+            "int range g0/0 - 2\nshut",
+            "int g0/0\nswitchport",
+            "int g0/0\nsw",
+            "default interface g0/0",
         ):
             result = manual_cli.validate_manual_config(cmd, [{"name": "R1", "host": "192.0.2.1"}])
             self.assertFalse(result["valid"], cmd)
-            self.assertTrue(any("lockout" in error["message"].lower() for error in result["errors"]))
+            self.assertTrue(any("lockout" in error["message"].lower() for error in result["errors"]), cmd)
+
+        safe = manual_cli.validate_manual_config(
+            "int g0/0\ndescription MGMT link\nno cdp enable\nno shut",
+            [{"name": "R1", "host": "192.0.2.1"}],
+        )
+        self.assertTrue(safe["valid"], safe["errors"])
 
     def test_mode_entry_and_save_boilerplate_are_blocked_with_hints(self):
         for cmd in ("configure terminal\ninterface Loopback10", "write memory", "do show ip int brief"):

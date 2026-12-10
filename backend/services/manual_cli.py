@@ -258,7 +258,34 @@ def _check_command_typo(low, context):
 
 
 def _is_shutdown_cmd(low):
-    return low in ("shutdown", "shut")
+    return bool(re.fullmatch(r"sh(?:u(?:t(?:d(?:o(?:w(?:n)?)?)?)?)?)?", low))
+
+
+def _targets_management_interface(current_if, host_if):
+    """Return True if current_if (single interface or range) includes host_if."""
+    if not current_if or not host_if:
+        return False
+    if current_if == host_if:
+        return True
+    # Handle comma-separated lists and ranges like "GigabitEthernet0/0 - 2" or "g0/0-3"
+    m_host = re.fullmatch(r"([A-Za-z-]+)(\d+(?:/\d+)*)/(\d+)", host_if)
+    for part in str(current_if).split(","):
+        token = part.strip()
+        if _interface_name(token) == host_if:
+            return True
+        if m_host:
+            m_range = re.fullmatch(
+                r"(?i)(?:([a-z-]+)\s*)?(\d+(?:/\d+)*)/(\d+)\s*-\s*(\d+)",
+                token,
+            )
+            if m_range:
+                prefix_raw, slot, start_s, end_s = m_range.groups()
+                prefix = _interface_name(f"{prefix_raw or m_host.group(1)}{slot}/{start_s}")
+                if prefix.startswith(f"{m_host.group(1)}{m_host.group(2)}/"):
+                    start_p, end_p, host_p = int(start_s), int(end_s), int(m_host.group(3))
+                    if min(start_p, end_p) <= host_p <= max(start_p, end_p):
+                        return True
+    return False
 
 
 def _normalize_ping(low):
@@ -489,7 +516,9 @@ def validate_manual_config(commands_text, devices=None):
         if (
             low.startswith(("ip address ", "no ip address", "description ", "ip ospf ", "no ip ospf ",
                             "switchport ", "no switchport", "encapsulation ", "standby ", "channel-group "))
-            or low in ("shutdown", "shut", "no shutdown", "no shut")
+            or low == "switchport"
+            or _is_shutdown_cmd(low)
+            or re.fullmatch(r"no\s+sh(?:u(?:t(?:d(?:o(?:w(?:n)?)?)?)?)?)?", low)
         ):
             if not context.startswith("interface "):
                 diagnostics.append(_diagnostic(raw_line, command, "error",
@@ -591,14 +620,29 @@ def validate_manual_config(commands_text, devices=None):
                 diagnostics.append(_diagnostic(raw_line, command, "error",
                                                "Invalid OSPF cost.", "Use an OSPF cost from 1 to 65535."))
 
-        if _is_shutdown_cmd(low) or low == "no ip address" or (low.startswith("ip address ") and context.startswith("interface ")):
-            mgmt = current_interface
+        default_if = re.fullmatch(r"default\s+(?:interface|int)\s+(.+)", low)
+        if default_if:
+            target_if = _interface_name(default_if.group(1))
             for device in targets:
                 host_interface = _management_interface_for(device)
-                if mgmt == host_interface:
+                if _targets_management_interface(target_if, host_interface):
                     diagnostics.append(_diagnostic(raw_line, command, "error",
                                                    f"Management interface lockout blocked on {device['name']}.",
-                                                   f"Do not shut down or change the IP on {host_interface}; it carries {device['host']}."))
+                                                   f"Do not reset {host_interface}; it carries {device['host']}."))
+
+        if context.startswith("interface ") and not diagnostics:
+            safe_on_mgmt = (
+                low.startswith(("description ", "desc ", "no description", "no desc", "cdp ", "no cdp ", "lldp ", "no lldp "))
+                or re.fullmatch(r"no\s+sh(?:u(?:t(?:d(?:o(?:w(?:n)?)?)?)?)?)?", low)
+            )
+            if not safe_on_mgmt:
+                mgmt = current_interface
+                for device in targets:
+                    host_interface = _management_interface_for(device)
+                    if _targets_management_interface(mgmt, host_interface):
+                        diagnostics.append(_diagnostic(raw_line, command, "error",
+                                                       f"Management interface lockout blocked on {device['name']}.",
+                                                       f"Only safe label/CDP commands are allowed on {host_interface}; it carries {device['host']}."))
 
         risk = None
         if low == "ip http server":

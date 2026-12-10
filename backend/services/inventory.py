@@ -152,7 +152,10 @@ def update_device(current_name, payload):
         if index is None:
             raise InventoryError("Device not found.")
         previous = existing[index]
-        device = _validate_payload(payload, current_name, previous.get("credentials", "LAB"))
+        merged_payload = dict(payload) if isinstance(payload, dict) else payload
+        if isinstance(merged_payload, dict) and "loopback" not in merged_payload:
+            merged_payload["loopback"] = previous.get("loopback")
+        device = _validate_payload(merged_payload, current_name, previous.get("credentials", "LAB"))
         if any(d["name"] == device["name"] and d["name"] != current_name for d in existing):
             raise InventoryError("Device name already exists.")
         if any(str(d["host"]) == device["host"] and d["name"] != current_name for d in existing):
