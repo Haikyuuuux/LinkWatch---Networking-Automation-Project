@@ -10,7 +10,7 @@ from . import jobs, store
 from .config import Config
 from .drivers import DeviceError, open_session
 from .drivers import simulator
-from .services import backup, changes, compliance, config_watch, crud as crud_service, facts
+from .services import backup, changes, compliance, config_watch, crud as crud_service, facts, manual_cli
 from .services import monitor, reachability
 from .services import inventory as inv
 
@@ -71,6 +71,108 @@ def inventory():
     return ok(inv.devices())
 
 
+@bp.post("/api/inventory")
+def inventory_create():
+    device = inv.create_device(body())
+    if Config.MODE == "simulation":
+        simulator.upsert_sim_device(device)
+    _invalidate_monitor_cache(reset_discovery=True)
+    with store.lock:
+        store.state["reachability"] = None
+    _refresh_topology_after_inventory_change()
+    store.log_event("inventory", f"Added device {device['name']} ({device['host']}).")
+    return ok(device, 201)
+
+
+def _refresh_topology_after_inventory_change(removed_name=None):
+    with store.lock:
+        topo = store.state["topology"]
+        if topo and removed_name:
+            topo["links"] = [
+                link for link in topo.get("links", [])
+                if removed_name not in (link.get("a"), link.get("b"))
+            ]
+    if topo is not None:
+        facts.build_topology(inv.devices())
+
+
+@bp.put("/api/inventory/<name>")
+def inventory_update(name):
+    changed = inv.update_device(name, body())
+    device = changed["device"]
+    if Config.MODE == "simulation":
+        simulator.upsert_sim_device(device, changed["previous_name"])
+    _invalidate_monitor_cache(reset_discovery=True)
+    with store.lock:
+        store.state["facts"].pop(changed["previous_name"], None)
+        store.state["audit"].pop(changed["previous_name"], None)
+        store.state["reachability"] = None
+    _refresh_topology_after_inventory_change(
+        changed["previous_name"] if changed["previous_name"] != device["name"] else None
+    )
+    store.log_event("inventory", f"Updated device {changed['previous_name']} -> {device['name']}.")
+    return ok(device)
+
+
+@bp.delete("/api/inventory/<name>")
+def inventory_delete(name):
+    deleted = inv.delete_device(name)
+    if Config.MODE == "simulation":
+        simulator.remove_sim_device(name)
+    _invalidate_monitor_cache(reset_discovery=True)
+    with store.lock:
+        store.state["facts"].pop(name, None)
+        store.state["audit"].pop(name, None)
+        store.state["reachability"] = None
+    _refresh_topology_after_inventory_change(name)
+    store.log_event("inventory", f"Deleted device {name}.")
+    return ok(deleted)
+
+
+def _reset_state_for_lab(doc):
+    devices = doc["devices"]
+    active_names = {d["name"] for d in devices}
+    if Config.MODE == "simulation":
+        simulator.init_simulation(devices)
+    _invalidate_monitor_cache(reset_discovery=True)
+    with store.lock:
+        store.state["facts"] = {}
+        store.state["topology"] = None
+        store.state["audit"] = {}
+        store.state["audit_at"] = None
+        store.state["reachability"] = None
+        store.state["monitor"] = {"checked_at": None, "devices": {}, "all_reachable": False}
+        cm = store.state.get("config_monitor")
+        if isinstance(cm, dict):
+            cm["devices"] = {k: v for k, v in (cm.get("devices") or {}).items() if k in active_names}
+            cm["alerts"] = [a for a in (cm.get("alerts") or []) if a.get("device") in active_names]
+            cm["last_error"] = None
+
+
+@bp.get("/api/labs")
+def labs_list():
+    return ok(inv.list_labs())
+
+
+@bp.post("/api/labs")
+def labs_create():
+    doc = inv.create_lab(body())
+    _reset_state_for_lab(doc)
+    lab = doc["lab"]
+    store.log_event("inventory", f"Created lab {lab['name']} ({len(doc['devices'])} device(s)).")
+    return ok({"lab": lab, "devices": doc["devices"], "catalog": inv.list_labs()}, 201)
+
+
+@bp.post("/api/labs/switch")
+def labs_switch():
+    b = body()
+    doc = inv.switch_lab(b.get("id"))
+    _reset_state_for_lab(doc)
+    lab = doc["lab"]
+    store.log_event("inventory", f"Switched active lab to {lab['name']} ({len(doc['devices'])} device(s)).")
+    return ok({"lab": lab, "devices": doc["devices"], "catalog": inv.list_labs()})
+
+
 @bp.get("/api/devices/<name>/config")
 def device_config(name):
     device = inv.pick([name])[0]
@@ -96,15 +198,35 @@ def _invalidate_monitor_cache(reset_discovery=False):
             _monitor_last_discovery = 0.0
 
 
-def _start_discovery(targets, trigger):
+def _start_discovery(targets, trigger, fresh=False):
     global _monitor_last_discovery
 
-    worker = _guard(facts.mark_unreachable)(facts.collect)
-    extra = lambda _: facts.build_topology(inv.devices())
+    def finish_discover(_job):
+        devices = inv.devices()
+        known_names = {d["name"] for d in devices}
+        if fresh:
+            with store.lock:
+                for stale in [k for k in list(store.state["facts"]) if k not in known_names]:
+                    store.state["facts"].pop(stale, None)
+        facts.build_topology(devices, fresh=fresh)
+
+    prechecked = monitor.probe_devices(targets) if Config.MODE == "live" else {}
+
+    def discover_device(device):
+        if Config.MODE == "live":
+            status = prechecked.get(device["name"])
+            if status and not status.get("reachable"):
+                raise DeviceError(
+                    f"Unreachable {device['name']} ({device['host']}): "
+                    f"{status.get('message', 'SSH port 22 is unavailable')}."
+                )
+        return facts.collect(device)
+
+    worker = _guard(facts.mark_unreachable)(discover_device)
     job_id, started = jobs.start_unique(
         "discover", targets, worker,
-        _finish("discover", extra, record_event=trigger != "automatic"),
-        {"trigger": trigger},
+        _finish("discover", finish_discover, record_event=trigger != "automatic"),
+        {"trigger": trigger, "fresh": fresh},
     )
     if started:
         with _monitor_lock:
@@ -120,12 +242,15 @@ def monitor_status():
         if _monitor_cache and now - _monitor_checked_at < Config.AUTO_MONITOR_INTERVAL:
             return ok(copy.deepcopy(_monitor_cache))
 
-        targets = inv.devices()
-        statuses = monitor.probe_devices(targets)
-        checked_at = store.now_iso()
-        all_reachable = bool(statuses) and all(
-            result["reachable"] for result in statuses.values()
-        )
+    targets = inv.devices()
+    statuses = monitor.probe_devices(targets)
+    checked_at = store.now_iso()
+    all_reachable = bool(statuses) and all(
+        result["reachable"] for result in statuses.values()
+    )
+
+    with _monitor_lock:
+        now = time.monotonic()
         with store.lock:
             previous = store.state["monitor"]
             was_all_reachable = previous["all_reachable"]
@@ -136,6 +261,7 @@ def monitor_status():
                 "all_reachable": all_reachable,
             }
             if topology:
+                facts_map = store.state["facts"]
                 for node in topology["nodes"]:
                     status = statuses.get(node["id"])
                     if status and not node.get("external"):
@@ -146,6 +272,13 @@ def monitor_status():
                         for name in (link["a"], link["b"])
                     ):
                         link["status"] = "unknown"
+                    elif link.get("status") == "unknown":
+                        fa = facts_map.get(link["a"]) or {}
+                        fb = facts_map.get(link["b"]) or {}
+                        ia = next((i for i in fa.get("interfaces", []) if i.get("name") == link["a_if"]), None)
+                        ib = next((i for i in fb.get("interfaces", []) if i.get("name") == link["b_if"]), None)
+                        if ia and ib and all(i["status"] == "up" and i["protocol"] == "up" for i in (ia, ib)):
+                            link["status"] = "up"
 
         discovery_job_id = None
         discovery_started = False
@@ -181,11 +314,25 @@ def change_catalog():
     return ok(changes.catalog())
 
 
+def _pick_targets(raw_devices, require_non_empty=False):
+    if raw_devices is None:
+        if require_non_empty:
+            raise ValueError("Select one or more devices.")
+        return inv.devices()
+    if not isinstance(raw_devices, list) or not all(isinstance(name, str) for name in raw_devices):
+        raise ValueError("Devices must be a list of device names.")
+    if require_non_empty and not raw_devices:
+        raise ValueError("Select one or more devices.")
+    if len(set(raw_devices)) != len(raw_devices):
+        raise ValueError("A device can only be selected once.")
+    return inv.pick(raw_devices or None)
+
+
 @bp.post("/api/changes/preview")
 def change_preview():
     b = body()
     params = changes.prepare(b.get("change"), b.get("params"))
-    targets = inv.pick(b.get("devices") or None)
+    targets = _pick_targets(b.get("devices"))
     return ok({"params": params, "devices": {d["name"]: changes.render(b["change"], params, d) for d in targets}})
 
 
@@ -256,8 +403,30 @@ def crud_preview():
     params = b.get("params") or {}
     if not isinstance(params, dict):
         raise ValueError("CRUD parameters must be an object.")
-    targets = inv.pick(b.get("devices") or None)
+    targets = _pick_targets(b.get("devices"))
     return ok({"devices": {d["name"]: _crud_preview_commands(action, params, d) for d in targets}})
+
+
+@bp.get("/api/cli/reference")
+def cli_reference():
+    return ok(manual_cli.command_reference())
+
+
+@bp.post("/api/cli/validate")
+def cli_validate():
+    b = body()
+    mode = b.get("mode")
+    devices = _pick_targets(b.get("devices"))
+    commands = b.get("commands")
+    if not isinstance(commands, str):
+        raise ValueError("Commands must be a string.")
+    if mode == "auto":
+        return ok(manual_cli.validate_manual_cli(commands, devices))
+    if mode == "config":
+        return ok(manual_cli.validate_manual_config(commands, devices))
+    if mode == "show":
+        return ok(manual_cli.validate_manual_show(commands))
+    raise ValueError("Mode must be auto, config, or show.")
 
 
 # ---------------------------------------------------------------- background jobs
@@ -360,22 +529,29 @@ def _crud_worker(action, params):
     raise ValueError("Choose a supported CRUD operation.")
 
 
+def _manual_worker(worker):
+    """Fail quickly for devices whose SSH port is unavailable before opening Netmiko."""
+    def run(device):
+        status = monitor.probe_devices([device]).get(device["name"], {})
+        if not status.get("reachable"):
+            raise DeviceError(
+                f"Skipped {device['name']} ({device['host']}): "
+                f"{status.get('message', 'SSH port 22 is unavailable')}."
+            )
+        return worker(device)
+    return run
+
+
 @bp.post("/api/jobs/<kind>")
 def start_job(kind):
     b = body()
-    if kind == "crud":
-        device_names = b.get("devices")
-        if (not isinstance(device_names, list) or not device_names
-                or not all(isinstance(name, str) for name in device_names)):
-            raise ValueError("Select one or more devices.")
-        if len(set(device_names)) != len(device_names):
-            raise ValueError("A device can only be selected once.")
-        targets = inv.pick(device_names)
+    if kind in ("crud", "manual_config", "manual_show", "manual_cli"):
+        targets = _pick_targets(b.get("devices"), require_non_empty=True)
     else:
-        targets = inv.pick(b.get("devices") or None)
+        targets = _pick_targets(b.get("devices"))
     meta = {}
     if kind == "discover":
-        job_id, _ = _start_discovery(targets, "manual")
+        job_id, _ = _start_discovery(targets, "manual", fresh=bool(b.get("fresh")))
         return ok({"job_id": job_id}, 202)
     elif kind == "crud":
         action = b.get("action")
@@ -423,6 +599,43 @@ def start_job(kind):
                     _rollback_jobs.popitem(last=False)
 
         worker, extra, meta = apply_with_rollback, save_rollback, {"change": change, "params": params}
+    elif kind == "manual_config":
+        commands = b.get("commands")
+        if not isinstance(commands, str):
+            raise ValueError("Commands must be a string.")
+        validation = manual_cli.validate_manual_config(commands, targets)
+        if not validation["valid"]:
+            raise ValueError("; ".join(e["message"] for e in validation["errors"]))
+        worker, extra, meta = (
+            _manual_worker(lambda device: manual_cli.execute_manual_config(device, commands)),
+            None,
+            {"mode": "manual_config"},
+        )
+    elif kind == "manual_show":
+        commands = b.get("commands")
+        if not isinstance(commands, str):
+            raise ValueError("Commands must be a string.")
+        validation = manual_cli.validate_manual_show(commands)
+        if not validation["valid"]:
+            raise ValueError("; ".join(e["message"] for e in validation["errors"]))
+        worker, extra, meta = (
+            _manual_worker(lambda device: manual_cli.execute_manual_show(device, commands)),
+            None,
+            {"mode": "manual_show"},
+        )
+    elif kind == "manual_cli":
+        commands = b.get("commands")
+        if not isinstance(commands, str):
+            raise ValueError("Commands must be a string.")
+        validation = manual_cli.validate_manual_cli(commands, targets)
+        if not validation["valid"]:
+            raise ValueError("; ".join(e["message"] for e in validation["errors"]))
+        refresh_topo = (lambda _job: facts.build_topology(inv.devices())) if validation["configCommands"] else None
+        worker, extra, meta = (
+            _manual_worker(lambda device: manual_cli.execute_manual_cli(device, commands)),
+            refresh_topo,
+            {"mode": validation["mode"]},
+        )
     elif kind == "reachability":
         with store.lock:
             store.state["reachability"] = None
@@ -430,7 +643,11 @@ def start_job(kind):
         def save_reachability(job):
             rows = [
                 e["result"] if e["status"] == "ok" and e["result"]
-                else {"device": name, "pings": {}, "ospf_neighbors": [], "error": e["message"]}
+                else {
+                    "device": name, "pings": {}, "ospf_neighbors": [],
+                    "protocols": [], "routing_neighbors": [], "route_summary": {},
+                    "error": e["message"],
+                }
                 for name, e in job["devices"].items()
             ]
             with store.lock:
@@ -494,7 +711,9 @@ def rollback_job(job_id):
 # ---------------------------------------------------------------------- backups
 @bp.get("/api/backups")
 def backups():
-    return ok(backup.list_backups())
+    active_names = {d["name"] for d in inv.devices()}
+    all_backups = backup.list_backups()
+    return ok({name: items for name, items in all_backups.items() if name in active_names})
 
 
 @bp.get("/api/backups/diff")

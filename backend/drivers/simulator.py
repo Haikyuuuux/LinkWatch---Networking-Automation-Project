@@ -15,18 +15,23 @@ from contextlib import contextmanager
 from ..config import Config
 from . import DeviceError
 
-# Same topology as the EVE-NG lab in docs/EVE-NG_VIRTUALBOX_GUIDE.md
+# Default in-memory demo topology for offline simulation mode
 LINKS = [
     ("R1", "GigabitEthernet0/1", "R2", "GigabitEthernet0/1"),
     ("R1", "GigabitEthernet0/2", "R3", "GigabitEthernet0/1"),
     ("R2", "GigabitEthernet0/2", "R3", "GigabitEthernet0/2"),
     ("R1", "GigabitEthernet0/3", "SW1", "GigabitEthernet0/1"),
 ]
+R4_LINK = ("R2", "GigabitEthernet0/3", "R4", "GigabitEthernet0/1")
 LINK_IPS = {
     ("R1", "GigabitEthernet0/1"): "10.0.12.1", ("R2", "GigabitEthernet0/1"): "10.0.12.2",
     ("R1", "GigabitEthernet0/2"): "10.0.13.1", ("R3", "GigabitEthernet0/1"): "10.0.13.2",
     ("R2", "GigabitEthernet0/2"): "10.0.23.1", ("R3", "GigabitEthernet0/2"): "10.0.23.2",
     ("R1", "GigabitEthernet0/3"): "10.0.14.1", ("SW1", "GigabitEthernet0/1"): "10.0.14.2",
+}
+R4_LINK_IPS = {
+    ("R2", "GigabitEthernet0/3"): "10.0.24.1",
+    ("R4", "GigabitEthernet0/1"): "10.0.24.2",
 }
 # A hardened baseline matching the starter configs. The drift action introduces temporary failures.
 _BASELINE = dict(ssh_v2=True, vty="ssh", banner="Authorized access only. Activity is monitored.",
@@ -41,15 +46,21 @@ _registry = {}
 _reg_lock = threading.Lock()
 
 
+def _active_links():
+    with _reg_lock:
+        has_r4 = "R2" in _registry and "R4" in _registry
+    return LINKS + ([R4_LINK] if has_r4 else [])
+
+
 def _full_if(text):
-    m = re.fullmatch(r"(?i)(gi|gigabitethernet|lo|loopback)\s*(\d+(?:/\d+)*)", text.strip())
+    m = re.fullmatch(r"(?i)(g|gi|gig|gigabitethernet|lo|loop|loopback)\s*(\d+(?:/\d+)*)", text.strip())
     if not m:
         return None
-    return ("GigabitEthernet" if m.group(1).lower().startswith("gi") else "Loopback") + m.group(2)
+    return ("GigabitEthernet" if m.group(1).lower().startswith("g") else "Loopback") + m.group(2)
 
 
 class SimDevice:
-    def __init__(self, name, host, role, loopback=None):
+    def __init__(self, name, host, role, loopback=None, with_r4=False):
         p = PROFILES.get(name, _BASELINE)
         self.name, self.host, self.role, self.loopback = name, host, role, loopback
         self.up, self.lock = True, threading.RLock()
@@ -68,6 +79,10 @@ class SimDevice:
         for (dev, ifname), ip in LINK_IPS.items():
             if dev == name:
                 self.ifaces[ifname].update(ip=ip, mask="255.255.255.252", up=True, desc="link")
+        if with_r4:
+            for (dev, ifname), ip in R4_LINK_IPS.items():
+                if dev == name:
+                    self.ifaces[ifname].update(ip=ip, mask="255.255.255.252", up=True, desc="link")
 
     # ---- show commands
     def show_version(self):
@@ -92,7 +107,7 @@ class SimDevice:
         rows = ["Codes: C - connected, L - local, S - static, O - OSPF"]
         rows.append("Gateway of last resort is not set")
         for destination, mask, next_hop in self.static_routes:
-            network = ipaddress.IPv4Network(f"{destination}/{mask}")
+            network = ipaddress.IPv4Network(f"{destination}/{mask}", strict=False)
             rows.append(f"S    {network.with_prefixlen} [1/0] via {next_hop}")
         for name, interface in self.ifaces.items():
             if not interface["ip"] or not interface["up"]:
@@ -132,11 +147,12 @@ class SimDevice:
 
     def show_cdp_detail(self):
         blocks = []
-        for a, a_if, b, b_if in LINKS:
+        for a, a_if, b, b_if in _active_links():
             for me, mine, other, theirs in ((a, a_if, b, b_if), (b, b_if, a, a_if)):
                 if me != self.name:
                     continue
-                remote = _registry.get(other)
+                with _reg_lock:
+                    remote = _registry.get(other)
                 if not (remote and remote.up and self.ifaces[mine]["up"] and remote.ifaces[theirs]["up"]):
                     continue
                 blocks.append("-------------------------\n"
@@ -202,7 +218,7 @@ class SimDevice:
                 ctx = None
                 continue
             if not self._handle(line, low, ctx):
-                m = re.match(r"(?i)interface\s+(\S+)$", line)
+                m = re.match(r"(?i)(?:interface|int)\s+(\S+)$", line)
                 iface = _full_if(m.group(1)) if m else None
                 ospf_m = re.fullmatch(r"(?i)router\s+ospf\s+(\d+)", line)
                 if m and iface and (iface in self.ifaces or iface.startswith("Loopback")):
@@ -268,10 +284,12 @@ class SimDevice:
                 i["desc"] = line[12:].strip()
             elif low == "no description":
                 i["desc"] = ""
-            elif low == "shutdown":
+            elif low == "shutdown" or low == "shut":
                 i["up"] = False
-            elif low == "no shutdown":
+            elif low == "no shutdown" or low == "no shut":
                 i["up"] = True
+            elif low in ("cdp enable", "no switchport"):
+                pass
             elif low == "no ip address":
                 i["ip"] = i["mask"] = None
             else:
@@ -320,7 +338,7 @@ class SimDevice:
             self.static_routes = [item for item in self.static_routes if item != route]
         elif re.fullmatch(r"ip domain-name \S+", low):
             self.domain = line.split()[-1]
-        elif low.startswith("crypto key generate rsa"):
+        elif low in ("cdp run", "ip routing") or low.startswith("crypto key generate rsa"):
             pass
         elif (b := re.fullmatch(r"banner\s+(?:motd|login)\s+(\^C|\S)(.*?)\1\s*", line, re.I)):
             self.banner = b.group(2).strip()
@@ -343,14 +361,18 @@ class SimSession:
         cmd = " ".join(command.lower().split())
         table = {"show version": "show_version", "show ip interface brief": "show_ip_int_brief",
                  "show ip route": "show_ip_route", "show cdp neighbors detail": "show_cdp_detail",
-                 "show running-config": "show_running", "show ip ospf interface brief": "show_ip_ospf_int_brief"}
+                 "show running-config": "show_running", "show ip ospf interface brief": "show_ip_ospf_int_brief",
+                 "show run": "show_running", "show ip int brief": "show_ip_int_brief",
+                 "show ip int br": "show_ip_int_brief", "show cdp neighbors": "show_cdp_detail"}
         with self._d.lock:
             if cmd == "show ip ospf neighbor":
                 return _ospf_neighbors(self._d)
-            ping = re.fullmatch(r"ping (\d+\.\d+\.\d+\.\d+) repeat 1 timeout 1", cmd)
+            ping = re.fullmatch(r"ping (\d+\.\d+\.\d+\.\d+)(?:\s+repeat\s+\d+)?(?:\s+timeout\s+\d+)?", cmd)
             if ping:
                 address = ping.group(1)
-                target = next((d for d in _registry.values() if address in (d.host, d.loopback)), None)
+                with _reg_lock:
+                    devs = list(_registry.values())
+                target = next((d for d in devs if address in (d.host, d.loopback)), None)
                 if target and address == target.loopback:
                     loop = target.ifaces.get("Loopback0")
                     reachable = bool(loop and loop["up"] and loop["ip"] == address and _sim_path_up(self._d, target))
@@ -392,13 +414,14 @@ def _active_ospf_links(device):
     if not cfg or not device.up:
         return []
     active = []
-    for a, a_if, b, b_if in LINKS:
-        if a == device.name:
-            other, local_if, remote_if = _registry.get(b), a_if, b_if
-        elif b == device.name:
-            other, local_if, remote_if = _registry.get(a), b_if, a_if
-        else:
-            continue
+    for a, a_if, b, b_if in _active_links():
+        with _reg_lock:
+            if a == device.name:
+                other, local_if, remote_if = _registry.get(b), a_if, b_if
+            elif b == device.name:
+                other, local_if, remote_if = _registry.get(a), b_if, a_if
+            else:
+                continue
         if not (other and other.up):
             continue
         other_cfg = other.ospf.get(1)
@@ -419,7 +442,9 @@ def _ospf_neighbors(device):
     rows = ["Neighbor ID     Pri   State           Dead Time   Address         Interface"]
     for other, local_if, remote_if, _ in _active_ospf_links(device):
         rid = (other.ospf.get(1) or {}).get("router_id") or other.loopback or other.host
-        ip = (other.ifaces.get(remote_if) or {}).get("ip") or LINK_IPS.get((other.name, remote_if), "0.0.0.0")
+        ip = (other.ifaces.get(remote_if) or {}).get("ip") or LINK_IPS.get(
+            (other.name, remote_if), R4_LINK_IPS.get((other.name, remote_if), "0.0.0.0")
+        )
         rows.append(f"{rid:<15} 1     FULL/DR         00:00:34    {ip:<15} {local_if}")
     return "\n".join(rows)
 
@@ -479,14 +504,15 @@ def _sim_path_up(source, target):
         name = pending.pop()
         if name == target.name:
             return True
-        for a, a_if, b, b_if in LINKS:
+        for a, a_if, b, b_if in _active_links():
             if a == name:
                 next_name, local_if, remote_if = b, a_if, b_if
             elif b == name:
                 next_name, local_if, remote_if = a, b_if, a_if
             else:
                 continue
-            current, neighbor = _registry.get(name), _registry.get(next_name)
+            with _reg_lock:
+                current, neighbor = _registry.get(name), _registry.get(next_name)
             if (next_name not in visited and current and neighbor and current.up and neighbor.up
                     and current.ifaces.get(local_if, {}).get("up")
                     and neighbor.ifaces.get(remote_if, {}).get("up")):
@@ -496,14 +522,35 @@ def _sim_path_up(source, target):
 
 
 def init_simulation(devices):
+    names = {d["name"] for d in devices}
+    with_r4 = "R2" in names and "R4" in names
     with _reg_lock:
         _registry.clear()
         for d in devices:
-            _registry[d["name"]] = SimDevice(d["name"], d["host"], d["role"], d.get("loopback"))
+            _registry[d["name"]] = SimDevice(d["name"], d["host"], d["role"], d.get("loopback"), with_r4=with_r4)
+
+
+def upsert_sim_device(device, previous_name=None):
+    if not (Config.MODE == "simulation"):
+        return
+    with _reg_lock:
+        if previous_name and previous_name != device["name"]:
+            _registry.pop(previous_name, None)
+        _registry[device["name"]] = SimDevice(
+            device["name"], device["host"], device["role"], device.get("loopback")
+        )
+
+
+def remove_sim_device(name):
+    if not (Config.MODE == "simulation"):
+        return
+    with _reg_lock:
+        _registry.pop(name, None)
 
 
 def toggle_outage(name):
-    dev = _registry.get(name)
+    with _reg_lock:
+        dev = _registry.get(name)
     if dev is None:
         raise DeviceError(f"Unknown device {name}.")
     dev.up = not dev.up
@@ -511,12 +558,13 @@ def toggle_outage(name):
 
 
 def toggle_link(device, interface):
-    pair = next(((a, a_if, b, b_if) for a, a_if, b, b_if in LINKS
+    pair = next(((a, a_if, b, b_if) for a, a_if, b, b_if in _active_links()
                  if (a == device and a_if == interface) or (b == device and b_if == interface)), None)
     if not pair:
         raise DeviceError(f"{device} {interface} is not a simulated lab link.")
     a, a_if, b, b_if = pair
-    left, right = _registry.get(a), _registry.get(b)
+    with _reg_lock:
+        left, right = _registry.get(a), _registry.get(b)
     if left is None or right is None:
         raise DeviceError("A simulated link endpoint is unavailable.")
     up = not (left.ifaces[a_if]["up"] and right.ifaces[b_if]["up"])
@@ -531,7 +579,8 @@ def toggle_link(device, interface):
 
 
 def sim_status():
-    return {n: d.up for n, d in _registry.items()}
+    with _reg_lock:
+        return {n: d.up for n, d in _registry.items()}
 
 
 @contextmanager

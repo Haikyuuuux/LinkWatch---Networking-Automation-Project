@@ -1,22 +1,55 @@
 """Live driver: real Cisco IOS devices over SSH using Netmiko."""
 import os
+import threading
 from contextlib import contextmanager
 
 from ..config import Config
 from . import DeviceError
 
+_locks_guard = threading.Lock()
+_device_locks = {}
+
+
+def _host_lock(host):
+    with _locks_guard:
+        lock = _device_locks.get(host)
+        if lock is None:
+            lock = threading.Lock()
+            _device_locks[host] = lock
+        return lock
+
+
+def is_host_busy(host):
+    with _locks_guard:
+        lock = _device_locks.get(host)
+        return bool(lock and lock.locked())
+
 
 class LiveSession:
     def __init__(self, conn):
         self._conn = conn
+        self.last_op = None
 
     def run(self, command):
+        self.last_op = command
         return self._conn.send_command(command, read_timeout=Config.SSH_READ_TIMEOUT)
 
     def config(self, lines):
-        return self._conn.send_config_set(lines, read_timeout=Config.SSH_READ_TIMEOUT)
+        self.last_op = "configure terminal"
+        out = self._conn.send_config_set(
+            lines,
+            read_timeout=Config.SSH_READ_TIMEOUT,
+            cmd_verify=False,
+        )
+        if any(str(line).strip().lower().startswith("hostname ") for line in lines):
+            try:
+                self._conn.set_base_prompt()
+            except Exception:
+                pass
+        return out
 
     def save(self):
+        self.last_op = "save_config"
         self._conn.save_config()
 
 
@@ -75,34 +108,59 @@ def _reason(exc):
 @contextmanager
 def open_live(device):
     from netmiko import ConnectHandler, NetmikoAuthenticationException, NetmikoTimeoutException
+    from netmiko.exceptions import ReadTimeout
+    import paramiko
 
     user, password, secret = _credentials(device)
     _allow_legacy_ssh()
     params = {"device_type": device["platform"], "host": device["host"], "username": user, "password": password,
               "conn_timeout": Config.SSH_CONN_TIMEOUT, "auth_timeout": Config.SSH_CONN_TIMEOUT + 5,
-              "banner_timeout": Config.SSH_CONN_TIMEOUT + 5, "timeout": Config.SSH_READ_TIMEOUT}
+              "banner_timeout": Config.SSH_BANNER_TIMEOUT, "blocking_timeout": max(30, Config.SSH_CONN_TIMEOUT),
+              "timeout": Config.SSH_READ_TIMEOUT, "read_timeout_override": Config.SSH_READ_TIMEOUT}
     if secret:
         params["secret"] = secret
     where = f"{device['name']} ({device['host']})"
+    host_lock = _host_lock(device["host"])
     conn = None
-    try:
-        conn = ConnectHandler(**params)
-        if secret:
-            conn.enable()
-        yield LiveSession(conn)
-    except DeviceError:
-        raise
-    except NetmikoAuthenticationException:
-        raise DeviceError(f"Login failed on {where}. Check the username and password in .env.")
-    except NetmikoTimeoutException as exc:
-        raise DeviceError(f"Cannot connect to {where}. {_reason(exc)}")
-    except OSError as exc:
-        raise DeviceError(f"Network error talking to {where}. {_reason(exc)}")
-    except Exception as exc:
-        raise DeviceError(f"Unexpected device error on {where} ({type(exc).__name__}).")
-    finally:
-        if conn is not None:
-            try:
-                conn.disconnect()
-            except Exception:
-                pass
+    session = None
+    connected = False
+    with host_lock:
+        try:
+            conn = ConnectHandler(**params)
+            if secret:
+                conn.enable()
+            connected = True
+            session = LiveSession(conn)
+            yield session
+        except DeviceError:
+            raise
+        except NetmikoAuthenticationException:
+            raise DeviceError(f"Login failed on {where}. Check the username and password in .env.")
+        except NetmikoTimeoutException as exc:
+            if connected:
+                op = f" during '{session.last_op}'" if session and session.last_op else ""
+                raise DeviceError(
+                    f"Command timed out on {where}{op} after connecting. [{type(exc).__name__}: {str(exc)[:200]}]"
+                )
+            raise DeviceError(f"Cannot connect to {where}. {_reason(exc)}")
+        except ReadTimeout as exc:
+            if connected:
+                op = f" while running '{session.last_op}'" if session and session.last_op else ""
+                raise DeviceError(
+                    f"Command read timed out on {where} after {Config.SSH_READ_TIMEOUT} seconds{op}."
+                ) from exc
+            detail = " ".join(str(exc).split())[:160]
+            hint = f" [{detail}]" if detail else ""
+            raise DeviceError(f"Cannot read the SSH response from {where} during login/prompt setup.{hint}") from exc
+        except (paramiko.ssh_exception.SSHException, paramiko.SSHException) as exc:
+            raise DeviceError(f"Cannot connect to {where}. {_reason(exc)}")
+        except OSError as exc:
+            raise DeviceError(f"Network error talking to {where}. {_reason(exc)}")
+        except Exception as exc:
+            raise DeviceError(f"Unexpected device error on {where} ({type(exc).__name__}).")
+        finally:
+            if conn is not None:
+                try:
+                    conn.disconnect()
+                except Exception:
+                    pass

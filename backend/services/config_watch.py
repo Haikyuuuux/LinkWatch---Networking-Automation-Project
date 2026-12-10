@@ -7,14 +7,13 @@ import logging
 import os
 import re
 import threading
-import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from .. import store
 from ..config import Config
-from ..drivers import DeviceError, open_session
-from . import backup, compliance, inventory
+from ..drivers import DeviceError, live, open_session
+from . import backup, compliance, inventory, monitor
 
 log = logging.getLogger("netpilot.config_watch")
 _scan_lock = threading.Lock()
@@ -72,6 +71,8 @@ def _save_document(document):
 
 
 def _read_config(device):
+    if Config.MODE == "live" and live.is_host_busy(device["host"]):
+        return {"skipped": True}
     try:
         with open_session(device) as session:
             return {"config": backup.clean(session.run("show running-config"))}
@@ -123,9 +124,17 @@ def scan_once(devices=None):
     """Take one parallel snapshot, update baselines, and publish any config diffs."""
     with _scan_lock:
         targets = devices if devices is not None else inventory.devices()
-        workers = max(1, min(Config.MAX_WORKERS, len(targets)))
+        prechecked = monitor.probe_devices(targets) if (devices is None and Config.MODE == "live") else {}
+
+        def _probe_and_read(device):
+            status = prechecked.get(device["name"])
+            if status and not status.get("reachable"):
+                return {"offline": True, "error": status.get("message", "Offline")}
+            return _read_config(device)
+
+        workers = max(1, min(Config.MAX_WORKERS, len(targets))) if targets else 1
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(_read_config, targets))
+            results = list(pool.map(_probe_and_read, targets))
 
         checked_at = store.now_iso()
         document = _load_document()
@@ -133,13 +142,21 @@ def scan_once(devices=None):
         new_alerts = []
         document_changed = False
         errors = []
+        offline_names = []
 
         for device, result in zip(targets, results):
             name = device["name"]
             previous = document["devices"].get(name)
+            if result.get("skipped"):
+                public_devices[name] = _public_device("ok" if previous else "baseline", checked_at, previous)
+                continue
+            if result.get("offline"):
+                offline_names.append(name)
+                public_devices[name] = _public_device("error", checked_at, previous, result["error"])
+                continue
             if "error" in result:
                 message = result["error"]
-                errors.append(f"{name}: {message}")
+                errors.append(f"{name}: {message.splitlines()[0][:80]}")
                 public_devices[name] = _public_device("error", checked_at, previous, message)
                 continue
 
@@ -191,14 +208,22 @@ def scan_once(devices=None):
         if document_changed:
             _save_document(document)
 
+        active_names = {d["name"] for d in targets}
+        visible_alerts = [a for a in document["alerts"] if a.get("device") in active_names]
+        summary_parts = []
+        if offline_names:
+            summary_parts.append(f"{len(offline_names)} offline ({', '.join(offline_names)})")
+        if errors:
+            summary_parts.extend(errors)
+
         monitor_state = {
             "enabled": True,
-            "status": "degraded" if errors else "ok",
+            "status": "degraded" if summary_parts else "ok",
             "interval_seconds": Config.CONFIG_MONITOR_INTERVAL,
             "checked_at": checked_at,
             "devices": public_devices,
-            "alerts": document["alerts"],
-            "last_error": "; ".join(errors) if errors else None,
+            "alerts": visible_alerts,
+            "last_error": "; ".join(summary_parts) if summary_parts else None,
         }
         with store.lock:
             store.state["config_monitor"] = monitor_state
@@ -229,14 +254,15 @@ def _publish_error(exc):
 
 
 def _run():
+    # Give the Flask server and browser time to start before the first SSH/config scan.
+    if _stop_event.wait(5):
+        return
     while not _stop_event.is_set():
-        started = time.monotonic()
         try:
             scan_once()
         except Exception as exc:
             _publish_error(exc)
-        remaining = max(0, Config.CONFIG_MONITOR_INTERVAL - (time.monotonic() - started))
-        _stop_event.wait(remaining)
+        _stop_event.wait(Config.CONFIG_MONITOR_INTERVAL)
 
 
 def start():

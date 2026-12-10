@@ -1,0 +1,33 @@
+{
+  "lab": {
+    "id": "l2-lab",
+    "name": "L2 Switch Lab",
+    "domain": "lab.local"
+  },
+  "devices": [
+    {
+      "name": "L2-SW1",
+      "host": "192.168.56.31",
+      "role": "switch",
+      "platform": "cisco_ios",
+      "credentials": "LAB",
+      "loopback": null
+    },
+    {
+      "name": "L2-SW2",
+      "host": "192.168.56.32",
+      "role": "switch",
+      "platform": "cisco_ios",
+      "credentials": "LAB",
+      "loopback": null
+    },
+    {
+      "name": "L2-SW3",
+      "host": "192.168.56.33",
+      "role": "switch",
+      "platform": "cisco_ios",
+      "credentials": "LAB",
+      "loopback": null
+    }
+  ]
+}

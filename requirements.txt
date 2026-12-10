@@ -1,4 +1,5 @@
 # NetPilot Python dependencies (install with: pip install -r requirements.txt)
 Flask>=3.0,<4.0
-netmiko>=4.3,<5.0
+netmiko==4.6.0
 python-dotenv>=1.0
+paramiko==3.4.1

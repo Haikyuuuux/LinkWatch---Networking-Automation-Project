@@ -1,0 +1,26 @@
+! Minimal EVE-NG bootstrap for L2-SW2 (Cisco IOSvL2) — SSH + MGMT IP only (configure VLANs/trunks in LinkWatch!)
+enable
+configure terminal
+hostname L2-SW2
+ip domain-name lab.local
+no ip domain-lookup
+username netadmin privilege 15 secret haiko
+crypto key generate rsa modulus 2048
+ip ssh version 2
+cdp run
+interface GigabitEthernet0/0
+ description MGMT
+ no switchport
+ ip address 192.168.56.32 255.255.255.0
+ no cdp enable
+ no shutdown
+exit
+line vty 0 4
+ login local
+ transport input ssh
+exit
+line vty 5 15
+ login local
+ transport input ssh
+end
+write memory

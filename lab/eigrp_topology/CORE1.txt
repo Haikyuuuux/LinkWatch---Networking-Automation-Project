@@ -1,0 +1,21 @@
+! Minimal EVE-NG bootstrap for CORE1 — SSH + MGMT IP only (configure everything else in LinkWatch!)
+enable
+configure terminal
+hostname CORE1
+ip domain-name lab.local
+no ip domain-lookup
+username netadmin privilege 15 secret CHANGE_ME_PASSWORD
+crypto key generate rsa modulus 2048
+ip ssh version 2
+cdp run
+interface GigabitEthernet0/0
+ description MGMT
+ ip address 192.168.56.21 255.255.255.0
+ no cdp enable
+ no shutdown
+exit
+line vty 0 4
+ login local
+ transport input ssh
+end
+write memory

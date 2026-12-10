@@ -73,13 +73,25 @@ def mark_failed(device, message):
         state["audit"][device["name"]] = {"error": message, "checked_at": now_iso()}
 
 
+def _vty_fix_lines(cfg):
+    headers = re.findall(r"^(line vty[^\n]*)$", cfg or "", re.M)
+    targets = [h.strip() for h in headers] or ["line vty 0 4"]
+    lines = []
+    for header in targets:
+        lines.extend([header, "transport input ssh", "exit"])
+    return lines
+
+
 def remediate_device(device):
     """Fix every failed rule in one session, save, then re-audit."""
     with open_session(device) as s:
-        before = evaluate(s.run("show running-config"))
+        before_cfg = s.run("show running-config")
+        before = evaluate(before_cfg)
         todo = [r for r in rules() if not before["results"][r.id]]
         if todo:
-            lines = [line for r in todo for line in r.fix()]
+            lines = []
+            for r in todo:
+                lines.extend(_vty_fix_lines(before_cfg) if r.id == "vty_ssh" else r.fix())
             out = s.config(lines)
             if re.search(r"%\s*Invalid input|Incomplete command|Command rejected", out, re.I):
                 raise DeviceError("The device rejected one of the fix commands.")

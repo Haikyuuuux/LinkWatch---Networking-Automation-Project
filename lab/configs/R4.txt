@@ -1,4 +1,13 @@
-! Optional management-only R4 template; R4 is not in the active four-device inventory.
+! R4 routed neighbor of R2.
+! EVE-NG links:
+!   R4 Gi0/0 -> same management network/cloud as R1, R2, R3, and SW1
+!   R4 Gi0/1 -> R2 Gi0/3
+! Management IP: 192.168.56.15/24
+! R2 Gi0/3:     10.0.24.1/30
+! R4 Gi0/1:     10.0.24.2/30
+! Router ID / Loopback0: 5.5.5.5
+!
+! Replace both secret placeholders before pasting.
 enable
 configure terminal
 hostname R4
@@ -13,16 +22,29 @@ service password-encryption
 banner motd #Authorized access only. Activity is monitored.#
 ntp server 192.168.56.1
 logging buffered 32768
+!
+interface GigabitEthernet0/0
+ description MGMT
+ ip address 192.168.56.15 255.255.255.0
+ no shutdown
+!
+interface GigabitEthernet0/1
+ description to R2 Gi0/3
+ ip address 10.0.24.2 255.255.255.252
+ cdp enable
+ no shutdown
+!
+interface Loopback0
+ description OSPF router ID
+ ip address 5.5.5.5 255.255.255.255
+!
+router ospf 1
+ router-id 5.5.5.5
+ network 10.0.24.0 0.0.0.3 area 0
+ network 5.5.5.5 0.0.0.0 area 0
+!
 line vty 0 4
  login local
  transport input ssh
-exit
-interface GigabitEthernet0/0
- ip address 192.168.56.15 255.255.255.0
- no shutdown
-exit
-interface GigabitEthernet0/1
- cdp enable
- no shutdown
 end
 write memory

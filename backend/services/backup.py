@@ -157,7 +157,7 @@ def _global_state(lines):
 
 
 def _interface_state(lines):
-    state = {"description": None, "address": None, "shutdown": False}
+    state = {"description": None, "address": None, "shutdown": False, "ospf_cost": None}
     other = set()
     for line in lines:
         if line.startswith("description "):
@@ -168,6 +168,10 @@ def _interface_state(lines):
             state["address"] = None
         elif match := re.fullmatch(r"ip address\s+(" + _IP + r")\s+(" + _IP + r")", line, re.I):
             state["address"] = tuple(_ipv4(value) for value in match.groups())
+        elif match := re.fullmatch(r"ip ospf cost\s+(\d+)", line, re.I):
+            state["ospf_cost"] = int(match.group(1))
+        elif line == "no ip ospf cost":
+            state["ospf_cost"] = None
         elif line == "shutdown":
             state["shutdown"] = True
         elif line == "no shutdown":
@@ -233,7 +237,7 @@ def _restore_plan(current, target, device):
                     raise BackupError("This backup creates an interface with unsupported settings.")
                 if target_state["address"] and target_state["address"][0] == device["host"]:
                     raise BackupError("Restore would create or move the management interface. Restore it from the device console.")
-                current_state_if = {"description": None, "address": None, "shutdown": False}
+                current_state_if = {"description": None, "address": None, "shutdown": False, "ospf_cost": None}
             else:
                 current_state_if, current_other_if = _interface_state(current_section["lines"])
                 target_state, target_other = _interface_state(target_section["lines"])
@@ -258,6 +262,11 @@ def _restore_plan(current, target, device):
                 )
             if current_state_if["shutdown"] != target_state["shutdown"]:
                 updates.append("shutdown" if target_state["shutdown"] else "no shutdown")
+            if current_state_if["ospf_cost"] != target_state["ospf_cost"]:
+                updates.append(
+                    f"ip ospf cost {target_state['ospf_cost']}"
+                    if target_state["ospf_cost"] is not None else "no ip ospf cost"
+                )
             if updates:
                 commands.extend([header, *updates, "exit"])
             elif target_section and not current_section:

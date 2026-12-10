@@ -1,0 +1,33 @@
+{
+  "lab": {
+    "id": "eigrp-lab",
+    "name": "EIGRP Lab",
+    "domain": "lab.local"
+  },
+  "devices": [
+    {
+      "name": "EIGRP-CORE1",
+      "host": "192.168.56.21",
+      "role": "router",
+      "platform": "cisco_ios",
+      "credentials": "LAB",
+      "loopback": null
+    },
+    {
+      "name": "EIGRP-BRANCH1",
+      "host": "192.168.56.22",
+      "role": "router",
+      "platform": "cisco_ios",
+      "credentials": "LAB",
+      "loopback": null
+    },
+    {
+      "name": "EIGRP-BRANCH2",
+      "host": "192.168.56.23",
+      "role": "router",
+      "platform": "cisco_ios",
+      "credentials": "LAB",
+      "loopback": null
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 import io
+import json
 import tempfile
 import time
 import unittest
@@ -13,11 +14,30 @@ from backend.drivers import open_session
 from backend.drivers import simulator
 from backend.services import backup, compliance, crud, inventory
 
+_TEST_INVENTORY = {
+    "lab": {"name": "Test lab", "domain": "lab.local"},
+    "devices": [
+        {"name": "R1", "host": "192.168.56.11", "role": "router", "platform": "cisco_ios", "credentials": "LAB", "loopback": "1.1.1.1"},
+        {"name": "R2", "host": "192.168.56.12", "role": "router", "platform": "cisco_ios", "credentials": "LAB", "loopback": "2.2.2.2"},
+        {"name": "R3", "host": "192.168.56.13", "role": "router", "platform": "cisco_ios", "credentials": "LAB", "loopback": "3.3.3.3"},
+        {"name": "SW1", "host": "192.168.56.14", "role": "switch", "platform": "cisco_ios", "credentials": "LAB", "loopback": "4.4.4.4"},
+    ],
+}
+
+
+def _make_temp_inventory():
+    tmp = tempfile.TemporaryDirectory()
+    path = Path(tmp.name) / "inventory.json"
+    path.write_text(json.dumps(_TEST_INVENTORY), encoding="utf-8")
+    return tmp, path
+
 
 class CrudSimulationTests(unittest.TestCase):
     def setUp(self):
         self.old_mode = Config.MODE
         self.old_delay = Config.SIM_DELAY
+        self.old_inv = Config.INVENTORY_FILE
+        self.tempdir, Config.INVENTORY_FILE = _make_temp_inventory()
         Config.MODE = "simulation"
         Config.SIM_DELAY = 0
         self.devices = inventory.devices()
@@ -25,8 +45,10 @@ class CrudSimulationTests(unittest.TestCase):
         self.device = next(device for device in self.devices if device["name"] == "R1")
 
     def tearDown(self):
+        Config.INVENTORY_FILE = self.old_inv
         Config.MODE = self.old_mode
         Config.SIM_DELAY = self.old_delay
+        self.tempdir.cleanup()
         simulator.init_simulation(inventory.devices())
 
     def running_config(self):
@@ -134,7 +156,8 @@ class BackupFormatTests(unittest.TestCase):
                 Config.BACKUP_DIR = original_dir
 
     def test_restore_plan_refuses_management_interface_changes(self):
-        old_mode, old_delay = Config.MODE, Config.SIM_DELAY
+        old_mode, old_delay, old_inv = Config.MODE, Config.SIM_DELAY, Config.INVENTORY_FILE
+        tempdir, Config.INVENTORY_FILE = _make_temp_inventory()
         Config.MODE, Config.SIM_DELAY = "simulation", 0
         device = next(device for device in inventory.devices() if device["name"] == "R1")
         try:
@@ -149,7 +172,9 @@ class BackupFormatTests(unittest.TestCase):
             with self.assertRaisesRegex(backup.BackupError, "management interface"):
                 backup._restore_plan(current, target, device)
         finally:
+            Config.INVENTORY_FILE = old_inv
             Config.MODE, Config.SIM_DELAY = old_mode, old_delay
+            tempdir.cleanup()
             simulator.init_simulation(inventory.devices())
 
 
@@ -157,14 +182,18 @@ class GuiCrudApiTests(unittest.TestCase):
     def setUp(self):
         self.old_mode = Config.MODE
         self.old_delay = Config.SIM_DELAY
+        self.old_inv = Config.INVENTORY_FILE
+        self.tempdir, Config.INVENTORY_FILE = _make_temp_inventory()
         Config.MODE = "simulation"
         Config.SIM_DELAY = 0
         simulator.init_simulation(inventory.devices())
         self.client = create_app().test_client()
 
     def tearDown(self):
+        Config.INVENTORY_FILE = self.old_inv
         Config.MODE = self.old_mode
         Config.SIM_DELAY = self.old_delay
+        self.tempdir.cleanup()
         simulator.init_simulation(inventory.devices())
 
     def run_crud_job(self, body):
@@ -233,15 +262,22 @@ class GuiCrudApiTests(unittest.TestCase):
 
     def test_gui_exposes_crud_and_api_runs_confirmed_route_lifecycle(self):
         page = self.client.get("/")
+        with self.client.get("/static/img/favicon.svg") as favicon:
+            self.assertEqual(favicon.status_code, 200)
         self.assertIn(b'id="tab-crud"', page.data)
         self.assertIn(b'id="crud-form"', page.data)
-        for label in (b"Monitor", b"Topology", b"Reachability", b"Compliance", b"Operations", b"Backups"):
+        for label in (b"Devices", b"Map", b"Security", b"Configure", b"Backups"):
             self.assertIn(label, page.data)
-        self.assertIn(b"<summary>Demo</summary>", page.data)
+        self.assertIn(b'id="nav-overview"', page.data)
+        self.assertIn(b'id="btn-discover-fresh"', page.data)
         self.assertNotIn(b"More tools", page.data)
         self.assertNotIn(b'data-tab="bulk"', page.data)
-        self.assertIn(b'id="crud-preview-btn"', page.data)
-        self.assertIn(b'id="ops-rollback"', page.data)
+        self.assertNotIn(b'id="tab-health"', page.data)
+        self.assertEqual(page.data.count(b'id="btn-reachability"'), 1)
+        self.assertEqual(page.data.count(b'id="reachability-results"'), 1)
+        self.assertIn(b'id="crud-cli-commands"', page.data)
+        self.assertIn(b'id="btn-add-device"', page.data)
+        self.assertIn(b'id="crud-preview"', page.data)
         self.assertIn(b'id="bk-restore"', page.data)
         self.assertIn(b'id="bk-restore-confirm"', page.data)
 

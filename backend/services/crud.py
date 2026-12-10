@@ -106,6 +106,22 @@ def normalize_ospf_network(destination, area="0", pid="1"):
     }
 
 
+def normalize_vlan_id(value):
+    text = str(value if value is not None else "").strip()
+    if not re.fullmatch(r"\d{1,4}", text) or not 2 <= int(text) <= 4094 or 1002 <= int(text) <= 1005:
+        raise CrudError("VLAN ID must be between 2 and 4094 (excluding reserved 1002-1005).")
+    return int(text)
+
+
+def normalize_vlan_name(value):
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", text):
+        raise CrudError("VLAN name must be 1-32 letters, numbers, underscores, or hyphens.")
+    return text
+
+
 def _check_command_output(output):
     if _IOS_ERROR.search(output or ""):
         raise DeviceError("The device rejected a command: " + output.strip().splitlines()[-1][:100])
@@ -176,13 +192,24 @@ def _route_configured(config, route):
     )
 
 
-def _apply_and_verify(session, lines, verify, message):
+def _format_block(header, lines):
+    if lines is None:
+        return ""
+    return "\n".join([header, *(f" {line}" for line in lines)])
+
+
+def _apply_and_verify(session, lines, verify, message, summary=None):
     _check_command_output(session.config(lines))
     session.save()
     config = _check_show_output(session.run("show running-config"), "show running-config")
     if not verify(config):
         raise DeviceError("The change was saved, but the read-back check did not confirm it.")
-    return {"verified": True, "message": message}
+    result = {"verified": True, "message": message}
+    if summary:
+        text = summary(config) if callable(summary) else str(summary)
+        if text:
+            result["output"] = text
+    return result
 
 
 def read_interfaces(device):
@@ -223,6 +250,7 @@ def create_loopback(device, number=0):
             lines,
             verify,
             f"{name} created and verified",
+            summary=lambda cfg: _format_block(f"interface {name}", _interface_block(cfg, name)),
         )
 
 
@@ -242,6 +270,7 @@ def create_static_route(device, destination, next_hop):
             [command],
             lambda config: _route_configured(config, route),
             f"Static route {route['cidr']} via {route['next_hop']} created and verified",
+            summary=f"Verified in running-config:\n{command}",
         )
 
 
@@ -260,6 +289,7 @@ def update_interface_description(device, interface, description):
             [f"interface {name}", f"description {description}"],
             verify,
             f"Description on {name} updated and verified",
+            summary=lambda cfg: _format_block(f"interface {name}", _interface_block(cfg, name)),
         )
     return result
 
@@ -287,6 +317,7 @@ def update_interface_state(device, interface, is_up):
             [f"interface {name}", command],
             verify,
             f"{name} administratively {'up' if is_up else 'down'} and verified",
+            summary=lambda cfg: _format_block(f"interface {name}", _interface_block(cfg, name)),
         )
 
 
@@ -301,6 +332,7 @@ def delete_loopback(device, number):
             [f"no interface {name}"],
             lambda config: _interface_block(config, name) is None,
             f"{name} deleted and verified",
+            summary=f"Verified via show running-config: interface {name} is absent.",
         )
 
 
@@ -322,6 +354,7 @@ def delete_static_route(device, destination, next_hop):
             [command],
             lambda config: not _route_configured(config, route),
             f"Static route {route['cidr']} via {route['next_hop']} deleted and verified",
+            summary=f"Verified via show running-config: ip route {route['network']} {route['mask']} {route['next_hop']} is absent.",
         )
 
 
@@ -355,6 +388,7 @@ def create_ospf_network(device, destination, area="0", pid="1"):
             [f"router ospf {entry['pid']}", net_line, "exit"],
             verify,
             f"OSPF network {entry['cidr']} (area {entry['area']}) advertised and verified",
+            summary=lambda cfg: _format_block(f"router ospf {entry['pid']}", _ospf_block(cfg, entry["pid"])),
         )
 
 
@@ -373,6 +407,7 @@ def update_ospf_cost(device, interface, cost):
             [f"interface {name}", f"ip ospf cost {cost_val}", "exit"],
             verify,
             f"OSPF cost on {name} set to {cost_val} and verified",
+            summary=lambda cfg: _format_block(f"interface {name}", _interface_block(cfg, name)),
         )
 
 
@@ -397,6 +432,7 @@ def update_ospf_passive(device, interface, passive=True, pid="1"):
             [f"router ospf {pid_val}", cmd, "exit"],
             verify,
             f"{name} OSPF {'passive' if passive else 'active'} in process {pid_val} and verified",
+            summary=lambda cfg: _format_block(f"router ospf {pid_val}", _ospf_block(cfg, pid_val)),
         )
 
 
@@ -413,6 +449,7 @@ def update_ospf_router_id(device, router_id, pid="1"):
             [f"router ospf {pid_val}", f"router-id {rid}", "exit"],
             verify,
             f"OSPF process {pid_val} Router ID set to {rid} and verified",
+            summary=lambda cfg: _format_block(f"router ospf {pid_val}", _ospf_block(cfg, pid_val)),
         )
 
 
@@ -434,4 +471,55 @@ def delete_ospf_network(device, destination, area="0", pid="1"):
             [f"router ospf {entry['pid']}", f"no {net_line}", "exit"],
             verify,
             f"OSPF network {entry['cidr']} (area {entry['area']}) removed and verified",
+            summary=lambda cfg: _format_block(f"router ospf {entry['pid']}", _ospf_block(cfg, entry["pid"]))
+            or f"Verified via show running-config: {net_line} removed.",
         )
+
+
+def _vlan_present(vlan_brief_output, vlan_id):
+    return re.search(rf"(?m)^\s*{vlan_id}\s+\S+", vlan_brief_output or "") is not None
+
+
+def read_vlans(device):
+    with open_session(device) as session:
+        output = _check_show_output(session.run("show vlan brief"), "show vlan brief")
+    return {"verified": True, "message": "VLAN database read", "output": output}
+
+
+def create_vlan(device, vlan_id, name=None):
+    vid = normalize_vlan_id(vlan_id)
+    vname = normalize_vlan_name(name)
+    lines = [f"vlan {vid}"]
+    if vname:
+        lines.append(f"name {vname}")
+    lines.append("exit")
+    with open_session(device) as session:
+        _check_command_output(session.config(lines))
+        session.save()
+        output = _check_show_output(session.run("show vlan brief"), "show vlan brief")
+        if not _vlan_present(output, vid):
+            raise DeviceError(f"VLAN {vid} was saved, but 'show vlan brief' did not confirm it.")
+    matched = [line for line in output.splitlines() if re.match(rf"^\s*{vid}\s+", line)]
+    return {
+        "verified": True,
+        "message": f"VLAN {vid}{f' ({vname})' if vname else ''} created and verified",
+        "output": "\n".join(matched) if matched else output,
+    }
+
+
+def delete_vlan(device, vlan_id):
+    vid = normalize_vlan_id(vlan_id)
+    with open_session(device) as session:
+        before = _check_show_output(session.run("show vlan brief"), "show vlan brief")
+        if not _vlan_present(before, vid):
+            raise CrudError(f"VLAN {vid} does not exist on {device['name']}.")
+        _check_command_output(session.config([f"no vlan {vid}"]))
+        session.save()
+        after = _check_show_output(session.run("show vlan brief"), "show vlan brief")
+        if _vlan_present(after, vid):
+            raise DeviceError(f"Delete was saved, but VLAN {vid} still appears in 'show vlan brief'.")
+    return {
+        "verified": True,
+        "message": f"VLAN {vid} deleted and verified",
+        "output": f"Verified via show vlan brief: VLAN {vid} is absent.",
+    }

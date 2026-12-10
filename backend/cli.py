@@ -19,6 +19,9 @@ _MENU = (
     ("13", "OSPF    Set OSPF interface cost"),
     ("14", "OSPF    Toggle OSPF passive-interface"),
     ("15", "OSPF-   Remove network from OSPF"),
+    ("16", "CREATE  Create a VLAN (switches)"),
+    ("17", "READ    Show VLAN database (switches)"),
+    ("18", "DELETE  Remove a VLAN (switches)"),
 )
 _EXPECTED_ERRORS = (backup.BackupError, crud.CrudError, inventory.InventoryError, DeviceError, OSError)
 
@@ -149,6 +152,18 @@ def _dispatch(choice):
                     devices,
                     lambda device: crud.delete_ospf_network(device, net["cidr"], net["area"], net["pid"]),
                 )
+            else:
+                print("Delete cancelled.")
+        elif choice == "16":
+            vlan_id = crud.normalize_vlan_id(input("VLAN ID (2-4094): "))
+            vlan_name = crud.normalize_vlan_name(input("VLAN name (optional): "))
+            _run_for_devices(devices, lambda device: crud.create_vlan(device, vlan_id, vlan_name))
+        elif choice == "17":
+            _run_for_devices(devices, crud.read_vlans)
+        elif choice == "18":
+            vlan_id = crud.normalize_vlan_id(input("VLAN ID to delete (2-4094): "))
+            if _ask_confirmation(f"delete VLAN {vlan_id}", devices):
+                _run_for_devices(devices, lambda device: crud.delete_vlan(device, vlan_id))
             else:
                 print("Delete cancelled.")
     except _EXPECTED_ERRORS as exc:

@@ -1,0 +1,32 @@
+{
+  "lab": {
+    "name": "LinkWatch EIGRP Hub-and-Spoke Lab",
+    "domain": "lab.local"
+  },
+  "devices": [
+    {
+      "name": "CORE1",
+      "host": "192.168.56.21",
+      "role": "router",
+      "platform": "cisco_ios",
+      "credentials": "LAB",
+      "loopback": "10.255.0.1"
+    },
+    {
+      "name": "BRANCH1",
+      "host": "192.168.56.22",
+      "role": "router",
+      "platform": "cisco_ios",
+      "credentials": "LAB",
+      "loopback": "10.255.0.2"
+    },
+    {
+      "name": "BRANCH2",
+      "host": "192.168.56.23",
+      "role": "router",
+      "platform": "cisco_ios",
+      "credentials": "LAB",
+      "loopback": "10.255.0.3"
+    }
+  ]
+}
